@@ -5,13 +5,12 @@ in the design's terminal format, so the images can't drift from the styling
 the CLI actually prints — re-run this after touching `ui` and the README
 updates itself.
 
-``corpora --help`` / ``convert --help`` / ``validate`` are real runs: the
-validate shot converts a throwaway document first and reports its real
-stats. The ``library`` shots run against a small stand-in backend so that
-recording them never depends on anyone's storage credentials.
+``corpora --help`` / ``convert --help`` are real runs. The ``validate`` and
+``show`` shots run the real commands against stand-in corpora-core results, so
+recording them needs neither the core tools nor a corpus on this machine.
 
-The conversion GIF is the one thing not made here — a spinner and a task
-list ticking over need a real terminal; see ``docs/convert.tape`` (vhs).
+The conversion GIF is the one thing not made here — it needs a real terminal
+and the corpora-core EPUB tools on ``PATH``; see ``docs/convert.tape`` (vhs).
 
 Usage::
 
@@ -60,21 +59,28 @@ the front will reach a thousand ounces of silver a day.
 """
 
 
-class _Stored:
-    def __init__(self, filename: str, megabytes: float):
-        self.filename = filename
-        self.size_bytes = int(megabytes * 1024 * 1024)
-        self.repo_id = "exegia/corpus-archives"
-        self.url = f"https://huggingface.co/exegia/corpus-archives/{filename}"
-
-
-class _Storage:
-    def list(self):
-        return [
-            _Stored("the-art-of-war.corpus", 0.4),
-            _Stored("moby-dick.corpus", 2.0),
-            _Stored("summa-theologiae-1265.corpus", 41.7),
-        ]
+_VERDICT = {
+    "valid": True,
+    "corpus": "moby-dick-tf",
+    "path": "moby-dick-tf.zip",
+    "checks": {
+        "text_fabric_load": True,
+        "context_fabric_load": True,
+        "stats_match": True,
+        "samples_match": True,
+        "cfm_mmap_reload": True,
+        "shipped_cfm_load": None,
+        "shipped_cfm_match": None,
+    },
+    "reasons": [],
+    "stats": {
+        "max_slot": 1204311,
+        "max_node": 1216040,
+        "node_types": 4,
+        "node_features": 12,
+        "edge_features": 2,
+    },
+}
 
 
 _MANIFEST = {
@@ -164,18 +170,6 @@ def _shot(name: str):
     print(f"wrote {path.relative_to(DOCS.parent)}")
 
 
-def _quietly(argv: list[str]) -> None:
-    """Run a command with its narration — and the converters' — thrown away."""
-    saved = (ui.err, ui.out)
-    with open(os.devnull, "w") as devnull:
-        ui.err = ui.out = Console(file=devnull, width=WIDTH, theme=ui.THEME)
-        try:
-            with contextlib.redirect_stdout(devnull):
-                cli.main(argv)
-        finally:
-            ui.err, ui.out = saved
-
-
 def main() -> int:
     with _shot("corpora-help"):
         cli.main([])
@@ -188,27 +182,22 @@ def main() -> int:
         with contextlib.suppress(SystemExit):
             cli.main(["convert-epub", "--help"])
 
+    from corpora_cli import core_archive
+
+    def read(_target, view, **_params):
+        return _CONTENT if view == "content" else _INDEX
+
+    core_archive.validate = lambda _target: _VERDICT
+    core_archive.read = read
+
     with tempfile.TemporaryDirectory(prefix="corpora-docs-") as tmp:
-        source = Path(tmp) / "The Art of War.txt"
-        source.write_text(SAMPLE)
-        archive = Path(tmp) / "the-art-of-war.corpus"
-        _quietly(["convert", str(source), "-o", str(archive)])
+        bundle = Path(tmp) / "moby-dick-tf"
+        bundle.mkdir()
         with _shot("corpora-validate"):
-            cli.main(["validate", str(archive)])
-
-    import admin.services.corpus_detail as detail
-    import admin.services.storage as storage
-
-    storage.make_corpus_storage = lambda: _Storage()
-    detail.get_manifest = lambda filename: _MANIFEST
-    detail.get_index = lambda filename: _INDEX
-    detail.get_content = lambda filename, ref=None: _CONTENT
-
-    with _shot("corpora-library-list"):
-        cli.main(["library", "list"])
-
-    with _shot("corpora-library-show"):
-        cli.main(["library", "show", "moby-dick.corpus", "--ref", "Moby Dick 1"])
+            cli.main(["validate", str(bundle)])
+        with _shot("corpora-show"):
+            cli.main(["show", str(bundle)])
+            cli.main(["show", str(bundle), "--ref", "Moby Dick 1"])
 
     return 0
 

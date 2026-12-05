@@ -10,7 +10,8 @@
 #
 # Mirrors the Homebrew formula (Formula/cli.rb) without Homebrew: it builds
 # the corpora-cli package from a release-tag tarball into its own virtualenv,
-# lets pip/uv resolve the corpora-py dependency closure from PyPI, then
+# lets pip/uv resolve its dependencies from PyPI (releases up to 2.3.x pull in
+# the corpora-py closure; later ones only Typer, Rich and corpora-linking), then
 # replays the three fix-ups the formula does that a naive `pip install` would
 # miss — and one of them breaks on macOS without it:
 #
@@ -60,7 +61,7 @@ usage() {
   cat <<EOF
 Usage: curl -fsSL https://raw.githubusercontent.com/exegia/homebrew-corpora/main/install.sh | bash
 
-Installs corpora, corpora-api and cf-mcp into $HOME/.local/bin from a
+Installs corpora (and, for releases that ship them, corpora-api and cf-mcp) into $HOME/.local/bin from a
 release-tag tarball (latest by default), into its own virtualenv.
 Re-running it over an existing install recreates the virtualenv, so the
 same command also upgrades (or downgrades, with --version) in place.
@@ -270,16 +271,24 @@ then
   fi
 fi
 
-# Link the three commands.
+# Link the commands. `corpora-api` and `cf-mcp` are entry points of the
+# corpora-py dependency, which releases after 2.3.x no longer have: link them
+# where the installed release ships them, and drop stale links where it does not.
 miss=0
-for b in corpora corpora-api cf-mcp
+if [ ! -x "$VENV/bin/corpora" ]
+then
+  warn "corpora was not installed"
+  miss=1
+else
+  link_bin corpora
+fi
+for b in corpora-api cf-mcp
 do
-  if [ ! -x "$VENV/bin/$b" ]
+  if [ -x "$VENV/bin/$b" ]
   then
-    warn "$b was not installed (the corpora-py version may not ship it)"
-    miss=1
-  else
     link_bin "$b"
+  else
+    unlink_bin "$b"
   fi
 done
 

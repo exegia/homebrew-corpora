@@ -2,19 +2,17 @@
 
 Everything the terminal sees is decided here so `corpora_cli.cli` can stay
 about the pipeline: the accent/semantic palette, the emoji vocabulary, the
-two consoles (stdout for command output, stderr for narration), the live
-task list that tracks the conversion checkpoints, and the palette bridge that
-repaints Typer's rich help.
+two consoles (stdout for command output, stderr for narration), and the
+palette bridge that repaints Typer's rich help.
 
 The rules the rest of the package relies on:
 
 - Accent ``#D2A24C`` marks *structure* — headings, argument names, help
-  sections, the running step. Semantics get colour of their own: green
+  sections. Semantics get colour of their own: green
   success, yellow warning, blue info, red error.
 - Nothing here is required for the CLI to work. Rich drops colour on a
-  non-tty and honours ``NO_COLOR``, and every live surface has a plain
-  line-oriented fallback (see `ConversionReporter`), so piped and CI output
-  stays the same greppable text it has always been.
+  non-tty and honours ``NO_COLOR``, so piped and CI output stays the same
+  greppable text it has always been.
 """
 
 from __future__ import annotations
@@ -22,20 +20,14 @@ from __future__ import annotations
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, redirect_stdout
-from types import TracebackType
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from rich import box
 from rich.console import Console, RenderableType
-from rich.progress import Progress, ProgressColumn, TaskID, TextColumn
-from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 from rich.theme import Theme
 from rich.tree import Tree
-
-if TYPE_CHECKING:  # pragma: no cover - typing only
-    from rich.progress import Task
 
 ACCENT = "#D2A24C"
 
@@ -56,11 +48,6 @@ THEME = Theme(
         "prompt.choices": ACCENT,
         "prompt.default": "dim",
         "prompt.invalid": "red",
-        # Step states in the conversion task list.
-        "step.running": ACCENT,
-        "step.done": "green",
-        "step.failed": "red",
-        "step.pending": "dim",
     }
 )
 
@@ -72,10 +59,7 @@ ERR = "❌"
 INFO = "ℹ️"
 RUN = "⚙️"
 TITLE = "📖"
-LIBRARY = "📚"
 PUBLISH = "🚀"
-DOWNLOAD = "📥"
-TRASH = "🗑️"
 SECTIONS = "🧭"
 PASSAGE = "📄"
 
@@ -183,181 +167,6 @@ def style_typer_help() -> None:
             setattr(rich_utils, constant, style)
 
 
-# ── conversion task list ─────────────────────────────────────────────────────
-# The steps a conversion moves through, in order. The labels are ours; the
-# checkpoint strings that advance them belong to
-# `admin.services.conversion.run_conversion` (corpora-py, versioned
-# separately), so an unrecognised message is logged rather than swallowed and
-# a step left mid-flight is closed out when the reporter exits.
-
-_STEPS: tuple[str, ...] = (
-    "Parse source and build the Text-Fabric dataset",
-    "Compile the cache and package the .corpus archive",
-    "Validate the converted corpus",
-)
-
-_CHECKPOINTS: tuple[tuple[str, int], ...] = (
-    ("Parsing ", 0),
-    ("Inspecting ZIP", 0),
-    ("Extracting TEI documents", 0),
-    ("Text-Fabric dataset ready.", 1),
-    ("Validating converted corpus", 2),
-)
-
-_COMPLETE = "Conversion complete."
-
-
-def _checkpoint(message: str) -> int | None:
-    for prefix, index in _CHECKPOINTS:
-        if message.startswith(prefix):
-            return index
-    return None
-
-
-class _StepColumn(ProgressColumn):
-    """Spinner while a step runs, ✅ when it lands, ❌ when it fails.
-
-    Fixed five cells wide (an emoji is two) so the labels stay aligned as
-    steps flip between states, and the list sits in from the log lines above
-    it rather than butting against the margin.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._spinner = Spinner("dots", style="step.running")
-
-    def render(self, task: Task) -> RenderableType:
-        state = task.fields.get("state", "pending")
-        if state == "done":
-            return Text(f"  {OK} ")
-        if state == "failed":
-            return Text(f"  {ERR} ")
-        if state == "running":
-            return Text.assemble("  ", self._spinner.render(task.get_time()), "  ")
-        return Text("  ·  ", style="step.pending")
-
-
-class ConversionReporter:
-    """Progress surface for `run_conversion`'s callbacks.
-
-    On a live terminal the steps render as a task list — spinner on the one
-    running, ✅ behind the ones that landed — with converter warnings and
-    Text-Fabric's own chatter printed above it. Anywhere else (a pipe, CI,
-    the test suite) it degrades to the plain stderr lines this CLI has always
-    emitted, upstream's wording included.
-    """
-
-    def __init__(self, console: Console | None = None, *, live: bool | None = None):
-        self._console = console or err
-        self._live = self._console.is_terminal if live is None else live
-        self._progress: Progress | None = None
-        self._tasks: list[TaskID] = []
-        self._current: int | None = None
-
-    @property
-    def live(self) -> bool:
-        """True when the steps render as a task list rather than log lines."""
-        return self._live
-
-    def __enter__(self) -> ConversionReporter:
-        if not self._live:
-            return self
-        self._progress = Progress(
-            _StepColumn(),
-            TextColumn("{task.description}"),
-            console=self._console,
-            # The converters chatter on stdout; Live reprints it above the
-            # task list, which is why `cli` hands stdout to us untouched.
-            redirect_stdout=True,
-            redirect_stderr=False,
-        )
-        # A blank line above and below the list (see __exit__) keeps it from
-        # colliding with the converters' log chatter.
-        self._console.line()
-        self._progress.start()
-        self._tasks = [
-            self._progress.add_task(
-                _step_label(label, "pending"), total=1, start=False, state="pending"
-            )
-            for label in _STEPS
-        ]
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> bool:
-        # Never leave a spinner mid-flight: whatever was running either
-        # finished with the pipeline or died with it.
-        self._settle("failed" if exc_type is not None else "done")
-        if self._progress is not None:
-            self._progress.stop()
-            self._progress = None
-            self._console.line()
-        return False
-
-    # -- run_conversion callbacks --------------------------------------------
-
-    def title(self, display_name: str) -> None:
-        self._say(f"{TITLE} Title: {display_name}", style="heading")
-
-    def log(self, message: str) -> None:
-        if message.startswith(_COMPLETE):
-            self._settle("done")
-            self._say(f"{OK} {message}", style="success")
-            return
-        index = _checkpoint(message)
-        if index is None:
-            # Converter warnings (downgraded categories, skipped OCR pages)
-            # come through the same callback — always show them.
-            self._say(f"{WARN} {message}", style="warning")
-            return
-        self._advance(index)
-        if not self._live:
-            self._say(f"{RUN} {message}", style="info")
-
-    # -- internals -----------------------------------------------------------
-
-    def _advance(self, index: int) -> None:
-        for earlier in range(index):
-            self._set_state(earlier, "done")
-        self._set_state(index, "running")
-        self._current = index
-
-    def _settle(self, state: str) -> None:
-        if self._current is None:
-            return
-        for earlier in range(self._current):
-            self._set_state(earlier, "done")
-        self._set_state(self._current, state)
-        self._current = None
-
-    def _set_state(self, index: int, state: str) -> None:
-        if self._progress is None or index >= len(self._tasks):
-            return
-        self._progress.update(
-            self._tasks[index],
-            description=_step_label(_STEPS[index], state),
-            state=state,
-            completed=1 if state in ("done", "failed") else 0,
-            # Redraw now: a log line printed straight after this would
-            # otherwise reprint the task list as it stood at the last tick.
-            refresh=True,
-        )
-
-    def _say(self, message: str, *, style: str) -> None:
-        # Rich routes prints above an active Live region, so this is safe
-        # while the task list is on screen (see `log` on styling the `Text`
-        # rather than the print).
-        self._console.print(Text(message, style=style))
-
-
-def _step_label(label: str, state: str) -> str:
-    return f"[step.{state}]{label}[/step.{state}]"
-
-
 # ── tables, trees, spinners ──────────────────────────────────────────────────
 # Cell contents are wrapped in `Text` on the way in: corpus data (passages,
 # manifest values, filenames) is not markup and a stray "[" must not be
@@ -410,10 +219,10 @@ def key_value_table(mapping: Mapping[str, Any], *, key_header: str, value_header
 
 
 def passage_table(passages: Sequence[Any]) -> Table:
-    """Passages as `corpus_detail.get_content` returns them, or plain strings.
+    """Passages as corpora-core's content view returns them, or plain strings.
 
     Dicts carry ``ref``/``text`` — the ref column keeps every passage
-    addressable (``corpora library show … --ref <ref>`` again, deeper). A
+    addressable (``corpora show … --ref <ref>`` again, deeper). A
     plain-string sequence renders without the ref column.
     """
     rows: list[tuple[str, str]] = []
@@ -438,7 +247,7 @@ def passage_table(passages: Sequence[Any]) -> Table:
 
 
 def node_type_table(rows: Sequence[Mapping[str, Any]]) -> Table:
-    """Per-otype stats — the ``node_types`` list `corpus_detail.get_index`
+    """Per-otype stats — the ``node_types`` list corpora-core's index view
     returns (``type``/``count``/``avg_slots``/``is_slot``).
 
     The slot type is the corpus's atom (usually words); everything else
@@ -483,6 +292,18 @@ def print_validation(summary: Mapping[str, Any], console: Console | None = None)
     stats = summary.get("stats") or {}
     if stats:
         parts.append(key_value_table(stats, key_header="stat", value_header="value"))
+    checks = summary.get("checks") or {}
+    if checks:
+        # corpora-core reports each loader check as passed, failed, or not
+        # applicable to this archive (None).
+        marks = {True: OK, False: ERR, None: "—"}
+        parts.append(
+            key_value_table(
+                {name: marks.get(result, str(result)) for name, result in checks.items()},
+                key_header="check",
+                value_header="result",
+            )
+        )
     for reason in summary.get("reasons") or []:
         parts.append(Text(f"{ERR} reason: {reason}", style="error"))
     target = console or err
@@ -499,7 +320,7 @@ def print_validation(summary: Mapping[str, Any], console: Console | None = None)
 
 
 def section_tree(items: Sequence[Mapping[str, Any]]) -> Tree:
-    """Two-level section index — the shape `corpus_detail` returns.
+    """Two-level section index — the shape corpora-core's index view returns.
 
     The root is hidden: the caller has already printed the heading.
     """

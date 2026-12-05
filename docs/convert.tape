@@ -5,6 +5,10 @@
 # the working copy of the CLI on the prompt as `corpora`, and moves to a
 # scratch directory so the recording shows nothing but the conversion.
 #
+# The conversion is real, so the corpora-core EPUB tools must be available:
+# `corpora-epub-check` and `epub-to-tf` on PATH, or CORPORA_EPUB_CHECK_BIN and
+# CORPORA_EPUB_TO_TF_BIN exported before running vhs.
+#
 # Type and palette match the SVG shots (docs/terminal_svg.py): Google Sans
 # Code on #262626, same accent (#F7B500).
 
@@ -31,17 +35,12 @@ Type `cd /tmp/corpora-docs && clear` Enter
 Sleep 1s
 Show
 
-Type `corpora convert field-guide.epub -o field-guide.corpus`
+Type `corpora convert field-guide.epub -o field-guide-tf`
 Sleep 700ms
 Enter
 Sleep 11s
 
-Type `corpora validate field-guide.corpus`
-Sleep 500ms
-Enter
-Sleep 5s
-
-Type `ls`
+Type `ls field-guide-tf`
 Sleep 400ms
 Enter
 Sleep 3s

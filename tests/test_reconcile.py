@@ -10,6 +10,7 @@ misses and pairwise comparison catches.
 """
 
 import json
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -146,25 +147,23 @@ class TestSchema:
         assert "not found" in _usage_error(excinfo, capsys)
 
 
-class TestReconcileEndToEnd:
-    def test_converted_archive_reconciles_against_its_source(self, tmp_path, capsys):
-        # The real pipeline: convert plain text, then confirm the archive
-        # represents the document it came from — the .corpus is opened and
-        # the tf directory located inside it.
-        source = tmp_path / "sample.txt"
-        source.write_text(
-            "Sample Title\n\n"
-            "Chapter 1\n\n"
-            "Hello world this is a paragraph of test content for the cli.\n\n"
-            "Another paragraph with more words to convert into an archive.\n"
-        )
-        corpus = tmp_path / "sample.corpus"
-        schema = tmp_path / "sample.schema.json"
-        assert cli.main(["convert", str(source), "-o", str(corpus)]) == 0
-        assert cli.main(["schema", str(source), "-o", str(schema)]) == 0
+class TestReconcileArchive:
+    def test_a_zipped_corpus_is_opened_and_its_tf_directory_located(
+        self, two_level, tmp_path, capsys
+    ):
+        # reconcile accepts an archive as well as a directory: the ZIP is
+        # extracted and the tf directory found inside it.
+        schema, good, _ = two_level
+        archive = tmp_path / "good.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            for member in sorted(Path(good).iterdir()):
+                zf.write(member, f"tf/{member.name}")
         capsys.readouterr()
 
-        exit_code = cli.main(["reconcile", str(corpus), "--schema", str(schema), "--yes"])
+        exit_code = cli.main(
+            ["reconcile", str(archive), "--schema", str(schema)]
+            + ["--map", "h1=part", "--map", "h2=chapter"]
+        )
 
         assert exit_code == 0
         captured = capsys.readouterr()

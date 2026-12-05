@@ -1,0 +1,27 @@
+{
+  "name": "Corpora",
+  "id": "co.exegia.corpora.cli",
+  "version": "1.0.0",
+  "build": 1,
+  "capabilities": {
+    "application": true,
+    "process": {
+      "execute": ["corpora"],
+      "env": [
+        "HOME",
+        "CORPORA_TUI_CWD",
+        "CORPORA_EPUB_CHECK_BIN",
+        "CORPORA_EPUB_TO_TF_BIN",
+        "CORPORA_TEI_TO_TF_BIN",
+        "CORPORA_PDF_TO_TF_BIN",
+        "CORPORA_PDF_EXTRACT_BIN",
+        "CORPORA_VALIDATE_BIN",
+        "CORPORA_CORE_PYTHON",
+        "CORPORA_REX_BIN",
+        "REX_BLOCK",
+        "REX_SERVER",
+        "REX_SESSION"
+      ]
+    }
+  }
+}

@@ -1,27 +1,35 @@
-"""``corpora`` — terminal CLI over the corpora-py conversion pipeline.
+"""``corpora`` — terminal CLI for conversion, validation and reference linking.
 
-Runs the exact same pipeline as corpora-api's ``POST /convert`` — upload
-gate → parse → Text-Fabric → ``.cfm`` → ``.corpus`` → validation gate —
-but locally and synchronously, with no server, jobs, or transport
-involved: everything goes through the transport-free seams of the
-corpora-py distribution (`admin.services.*`), which this package depends
-on from PyPI.
+``convert`` hands the work to the separate **corpora-core** converters
+(`epub-to-tf`, `tei-to-tf`, `pdf-to-tf` and their Rust checkers) and
+publishes the Text-Fabric bundle directory they write. Those executables are
+not bundled with this package: each is found through its ``CORPORA_*_BIN``
+variable or on ``PATH`` (see `corpora_cli.epub_runtime` and
+`corpora_cli.core_tools`). EPUB sources run through the sidecar's job
+pipeline; TEI and PDF sources run the core command directly.
+
+``validate`` and ``show`` come from core's ``corpus-validate`` package
+(`corpora_cli.core_archive`): validation through its ``corpora-validate``
+command, and the Context-Fabric read views (sections, passages, nodes)
+through its reader. Both accept a bundle directory or an archive.
 
 The command surface is a Typer app rendered through Rich — panelled help
-with the accent palette, a live task list while a conversion runs, verdict
-panels for validation, tables and a section tree for corpus exploration
-(see `corpora_cli.ui`) — but stays line-oriented and scriptable: plain
-subcommands, no interactive screens or TUI.
+with the accent palette, verdict panels for validation, tables and a section
+tree for corpus exploration (see `corpora_cli.ui`) — and stays line-oriented
+and scriptable: plain subcommands, with ``--json`` on ``validate`` and
+``show``. ``corpora tui`` opens the interactive terminal app, an NSH app
+(`corpora_cli/tui`) that drives these same commands.
 
 Usage::
 
-    corpora convert mobydick.epub --name "Moby Dick" -o mobydick.corpus
-    corpora convert dataset.zip --format tf_zip
-    corpora validate mobydick.corpus
+    corpora convert mobydick.epub -o mobydick-tf
+    corpora convert edition.xml -o edition-tf -- --choice edited
+    corpora convert scan.pdf -- --languages eng+heb
+    corpora validate mobydick-tf
+    corpora show mobydick-tf --ref "chapter_1"
     corpora schema mobydick.epub -o mobydick.schema.json
-    corpora reconcile mobydick.corpus --schema mobydick.schema.json --yes
-    corpora library list
-    corpora library show mobydick.corpus --ref "Moby Dick 1"
+    corpora reconcile mobydick-tf --schema mobydick.schema.json --yes
+    corpora tui
 
 ``schema`` and ``reconcile`` answer a different question than ``validate``:
 not "is the archive internally sound?" but "does it faithfully represent the
@@ -31,21 +39,19 @@ with the archive's Text-Fabric sections — bridging the two sides' level
 names with an explicit or inferred ``--map`` — and reports what the
 conversion lost.
 
-`library publish`, `download` and `delete` write to shared storage on a
-person's behalf; they are hidden and locked until the CLI can sign in (see
-`AUTH_ISSUE`).
-
 Exit codes: 0 success; 1 work that was attempted and failed — a failed
-conversion, a corpus that fails its integrity checks, a storage error; 2 a
-request that was wrong — an unreadable source, an unknown format, a refused
-overwrite, unconfigured storage, a locked command, the pre-conversion upload
-gate, Click's own usage errors, and a bare `corpora`.
+conversion, a PDF below the score gate, a corpus that fails validation, a
+core tool that crashed; 2 a request that was wrong — an unreadable source,
+an unsupported format, an existing output, missing corpora-core tools, a
+read core refuses, Click's own usage errors, and a bare `corpora`; 130 a
+cancelled conversion.
 
 Scripting contract: the only stdout of ``convert`` is the result path
 (``corpus=$(corpora convert ...)``); logs and decoration go to stderr.
-``library list``/``show`` print their tables to stdout — they *are* the
-command's output — and degrade to plain text when piped (Rich drops
-colour on a non-tty; ``NO_COLOR`` is honoured).
+``show`` prints its tables to stdout — they *are* the command's output —
+and degrades to plain text when piped (Rich drops colour on a non-tty;
+``NO_COLOR`` is honoured). With ``--json``, ``validate`` and ``show`` print
+exactly one JSON object on stdout, errors included.
 """
 
 from __future__ import annotations
@@ -74,16 +80,7 @@ try:
 except ImportError:  # pragma: no cover - older Typer with real Click
     from click import Context as ClickContext  # type: ignore[assignment]
     from click import exceptions as click_exceptions  # type: ignore[no-redef]
-from admin.parsers.schema import CorpusCategory, SourceFormat
-from admin.services.conversion import (
-    ConversionError,
-    CorpusValidationError,
-    run_conversion,
-    validate_archive,
-)
-from admin.services.upload_validation import validate_upload
-
-from corpora_cli import ui
+from corpora_cli import core_archive, core_tools, ui, workspace
 from corpora_cli.epub_runtime import DEFAULT_MAX_SLOTS
 from corpora_cli.references import app as references_app
 from corpora_cli.sidecar import EpubJobManager, JobError
@@ -93,8 +90,8 @@ ui.style_typer_help()
 
 app = typer.Typer(
     name="corpora",
-    help="Convert documents into queryable .corpus text archives, using "
-    "the same pipeline as the corpora-api /convert endpoint.",
+    help="Convert EPUB, TEI and PDF sources into Text-Fabric bundles with the "
+    "corpora-core converters, then validate, browse and link them.",
     rich_markup_mode="rich",
     add_completion=True,
     # Uncaught exceptions are handled by `ui.install_traceback` (locals
@@ -103,32 +100,62 @@ app = typer.Typer(
     context_settings={"help_option_names": ["-h", "--help"]},
 )
 
-library_app = typer.Typer(
-    name="library",
-    help="Explore and manage stored archives on the configured backend.",
-    rich_markup_mode="rich",
-    pretty_exceptions_enable=False,
-    context_settings={"help_option_names": ["-h", "--help"]},
-)
-app.add_typer(library_app)
 app.add_typer(references_app)
 
-# Extension → format for the unambiguous cases. `.zip` is deliberately
-# absent: magic bytes and extensions can't tell a Text-Fabric dataset ZIP
-# from a TEI-document ZIP, so ZIP sources must pass an explicit --format.
-_EXTENSION_FORMATS: dict[str, SourceFormat] = {
-    ".epub": SourceFormat.EPUB,
-    ".html": SourceFormat.HTML,
-    ".htm": SourceFormat.HTML,
-    ".xhtml": SourceFormat.HTML,
-    ".xml": SourceFormat.XML,
-    ".tei": SourceFormat.TEI,
-    ".pdf": SourceFormat.PDF,
-    ".txt": SourceFormat.PLAIN,
-    ".text": SourceFormat.PLAIN,
-    ".md": SourceFormat.PLAIN,
-    ".markdown": SourceFormat.PLAIN,
+
+@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+def doc4cf(
+    ctx: typer.Context,
+    operation: Annotated[
+        str, typer.Argument(help="inventory, validate-tei, site, markdown, or analyze")
+    ],
+    source: Annotated[
+        Path, typer.Argument(exists=True, file_okay=False, help="TF directory or converted bundle")
+    ],
+    output: Annotated[Path, typer.Option("--output", "-o", help="New artifact directory")],
+) -> None:
+    """Inspect a corpus or export its reference with the core Doc4CF worker."""
+    tool = core_tools.discover_doc4cf()
+    if tool is None:
+        raise typer.BadParameter("Install corpora-doc4cf or set CORPORA_DOC4CF_BIN")
+    tf = source / "tf" if (source / "tf" / "otype.tf").is_file() else source
+    code = core_tools.run_converter(
+        [tool, operation, tf, output, *ctx.args], lambda line: typer.echo(line, err=True)
+    )
+    if code:
+        raise typer.Exit(code)
+    typer.echo(output)
+
+
+class ConvertFormat(StrEnum):
+    """Source formats corpora-core can convert to Text-Fabric."""
+
+    EPUB = "epub"
+    TEI = "tei"
+    PDF = "pdf"
+
+
+_EXTENSION_FORMATS: dict[str, ConvertFormat] = {
+    ".epub": ConvertFormat.EPUB,
+    ".tei": ConvertFormat.TEI,
+    ".xml": ConvertFormat.TEI,
+    ".pdf": ConvertFormat.PDF,
 }
+
+# Formats the retired corpora-py pipeline converted; corpora-core has no
+# converter for them.
+_RETIRED_EXTENSIONS = frozenset(
+    {".html", ".htm", ".xhtml", ".txt", ".text", ".md", ".markdown", ".zip"}
+)
+
+_CORE_TOOLS_HINT = (
+    "  Install the corpora-core converters (https://github.com/exegia/corpora-core) "
+    "and put them on PATH, or set the matching CORPORA_*_BIN variable."
+)
+
+# Exit codes of the core TEI/PDF commands that need their own handling.
+_CORE_USAGE_ERROR = 2
+_PDF_GATED = 3
 
 
 class SchemaFormat(StrEnum):
@@ -170,22 +197,24 @@ def _slugify(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
 
 
-def _infer_format(source: Path, declared: SourceFormat | str | None) -> SourceFormat:
+def _infer_format(source: Path, declared: ConvertFormat | str | None) -> ConvertFormat:
     if declared:
-        return SourceFormat(declared)
+        return ConvertFormat(declared)
+    if source.is_dir():
+        return ConvertFormat.TEI
     suffix = source.suffix.lower()
-    if suffix == ".zip":
+    if suffix in _RETIRED_EXTENSIONS:
         raise ui.fail(
-            "a .zip source is ambiguous — pass --format tf_zip "
-            "(a Text-Fabric dataset) or --format tei_zip (TEI documents)."
+            f"'{source.name}' is no longer a supported source — corpora convert "
+            "handles EPUB, TEI and PDF (plain text, Markdown, HTML and ZIP "
+            "sources were retired with the move to corpora-core)."
         )
     inferred = _EXTENSION_FORMATS.get(suffix)
     if inferred is None:
         known = ", ".join(sorted(_EXTENSION_FORMATS))
         raise ui.fail(
             f"cannot infer a source format from '{source.name}' — "
-            f"pass --format (recognized extensions: {known}, .zip with an "
-            "explicit --format)."
+            f"pass --format (recognized extensions: {known})."
         )
     return inferred
 
@@ -193,151 +222,13 @@ def _infer_format(source: Path, declared: SourceFormat | str | None) -> SourceFo
 # ── convert / validate ───────────────────────────────────────────────────────
 
 
-@app.command()
-def convert(
-    source: Annotated[
-        Path, typer.Argument(help="Path to the source document.", show_default=False)
-    ],
-    source_format: Annotated[
-        SourceFormat | None,
-        typer.Option(
-            "--format",
-            "-f",
-            help="Source format (inferred from the file extension when "
-            "omitted; required for .zip sources).",
-            show_default=False,
-        ),
-    ] = None,
-    name: Annotated[
-        str,
-        typer.Option("--name", "-n", help="Corpus name (fallback when the source has no title)."),
-    ] = "",
-    description: Annotated[
-        str, typer.Option("--description", "-d", help="Corpus description.")
-    ] = "",
-    category: Annotated[
-        CorpusCategory | None,
-        typer.Option(
-            "--category",
-            "-c",
-            help="Corpus structure category (auto-detected when omitted; an "
-            "upgrade the document tree can't support is downgraded with a "
-            "warning).",
-            show_default=False,
-        ),
-    ] = None,
-    output: Annotated[
-        Path | None,
-        typer.Option(
-            "--output",
-            "-o",
-            help="Output .corpus path (default: ./<slugified-title>.corpus).",
-            show_default=False,
-        ),
-    ] = None,
-    force: Annotated[
-        bool, typer.Option("--force", help="Overwrite the output file if it already exists.")
-    ] = False,
-) -> None:
-    """Convert a source document into a .corpus archive."""
-    source = source.expanduser()
-    if not source.is_file():
-        raise ui.fail(f"source file not found: {source}")
-    resolved_format = _infer_format(source, source_format)
-
-    # The same pre-conversion gate as POST /convert (issue #173): reject
-    # obviously non-convertible bytes before spending minutes converting.
-    report = validate_upload(source, resolved_format)
-    for warning in report.warnings:
-        ui.warn(warning)
-    if not report.convertible:
-        for reason in report.reasons:
-            ui.error(reason)
-        raise SystemExit(2)
-
-    def output_path_for(display_name: str) -> Path:
-        if output:
-            path = output.expanduser()
-        else:
-            stem = _slugify(display_name) or _slugify(source.stem) or "corpus"
-            path = Path.cwd() / f"{stem}.corpus"
-        if path.exists() and not force:
-            raise ui.fail(f"{path} already exists — pass --force to overwrite.")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        return path
-
-    # A live task list on a terminal; piped/CI output stays plain lines.
-    reporter = ui.ConversionReporter()
-    # text-fabric/cfabric print progress chatter straight to stdout; it has
-    # to go to stderr so the only stdout line is the result path (the
-    # scripting contract: `corpus=$(corpora convert ...)`). The live
-    # reporter redirects stdout itself — reprinting the chatter above its
-    # task list — so only the plain path wires the redirect by hand.
-    stdout_cm: contextlib.AbstractContextManager[Any] = (
-        contextlib.nullcontext() if reporter.live else contextlib.redirect_stdout(sys.stderr)
-    )
-
-    result: Path | None = None
-    with tempfile.TemporaryDirectory(prefix="corpora-cli-") as tmp:
-        try:
-            with reporter, stdout_cm:
-                result = run_conversion(
-                    source_path=source,
-                    work_dir=Path(tmp) / "work",
-                    source_format=resolved_format,
-                    converters=None,
-                    output_path_for=output_path_for,
-                    name=name,
-                    description=description,
-                    category=category,
-                    on_log=reporter.log,
-                    on_display_name=reporter.title,
-                    on_validation=lambda summary: ui.print_validation(summary),
-                )
-        except CorpusValidationError as exc:
-            # The archive was already written before the gate ran — keep it
-            # (the user may want to inspect it) but fail the command.
-            ui.error(str(exc))
-            raise typer.Exit(1) from exc
-        except ConversionError as exc:
-            ui.error(str(exc))
-            raise typer.Exit(1) from exc
-        finally:
-            # Release mmap-backed loader state before the temporary corpus
-            # directory is removed, including when the command is called
-            # directly rather than through `main()`.
-            _release_command_resources()
-
-    assert result is not None
-    ui.note(f"  {result.name} — {_human_size(result.stat().st_size)}")
-    print(result)
+def _default_output(source: Path) -> Path:
+    stem = _slugify(source.stem if source.is_file() else source.name) or "corpus"
+    return Path.cwd() / f"{stem}-tf"
 
 
-@app.command("convert-epub")
-def convert_epub(
-    source: Annotated[Path, typer.Argument(help="Path to a local EPUB file.", show_default=False)],
-    output: Annotated[
-        Path,
-        typer.Option(
-            "--output",
-            help="New output directory for the Text-Fabric bundle.",
-            show_default=False,
-        ),
-    ],
-    repair: Annotated[
-        bool,
-        typer.Option("--repair", help="Use the core converter's audited EPUB repair policy."),
-    ] = False,
-    max_slots: Annotated[
-        int,
-        typer.Option(
-            "--max-slots",
-            min=1,
-            help="Character-slot limit; raise it for very long books (no fixed ceiling).",
-        ),
-    ] = DEFAULT_MAX_SLOTS,
-) -> None:
-    """Convert a local EPUB to a validated Text-Fabric bundle."""
+def _run_epub_job(source: Path, output: Path, repair: bool, max_slots: int) -> None:
+    """Run one EPUB job through the sidecar's manager and exit with its outcome."""
     manager = EpubJobManager()
     request_id = "cli-" + uuid.uuid4().hex
     try:
@@ -350,6 +241,8 @@ def convert_epub(
         )
     except JobError as error:
         ui.error(error.message)
+        if error.code == "runtime_unavailable":
+            ui.note(_CORE_TOOLS_HINT)
         invalid_request = {
             "runtime_unavailable",
             "invalid_input",
@@ -397,6 +290,158 @@ def convert_epub(
     raise typer.Exit(1)
 
 
+def _run_core_converter(argv: list[str | Path], output: Path, label: str) -> None:
+    """Run a core TEI/PDF converter and exit with the CLI's exit-code contract.
+
+    The converter owns its output directory: on a failure it may leave a
+    report there on purpose (a gated PDF, a failed verification), so nothing
+    is removed here. What is left behind is reported instead.
+    """
+    try:
+        code = core_tools.run_converter(argv, ui.note)
+    except KeyboardInterrupt:
+        if output.exists():
+            ui.warn(f"interrupted: incomplete output left at {output}")
+        raise typer.Exit(130) from None
+    if code == 0:
+        print(output)
+        raise typer.Exit(0)
+    if output.exists():
+        ui.note(f"  the converter left its output at {output}")
+    if code == _PDF_GATED and label == "PDF":
+        ui.error("The PDF scored below the conversion threshold; no Text-Fabric was written.")
+        raise typer.Exit(1)
+    if code == _CORE_USAGE_ERROR:
+        ui.error(f"The {label} converter rejected the request.")
+        raise typer.Exit(2)
+    ui.error(f"The {label} conversion failed.")
+    raise typer.Exit(1)
+
+
+@app.command(context_settings={"allow_extra_args": True})
+def convert(
+    ctx: typer.Context,
+    source: Annotated[
+        Path,
+        typer.Argument(
+            help="Path to an EPUB, a TEI file or directory, or a PDF.", show_default=False
+        ),
+    ],
+    source_format: Annotated[
+        ConvertFormat | None,
+        typer.Option(
+            "--format",
+            "-f",
+            help="Source format (inferred from the file extension when omitted).",
+            show_default=False,
+        ),
+    ] = None,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="New output directory for the Text-Fabric bundle "
+            "(default: ./<slugified-source-name>-tf).",
+            show_default=False,
+        ),
+    ] = None,
+    repair: Annotated[
+        bool,
+        typer.Option("--repair", help="EPUB only: use the core converter's audited repair policy."),
+    ] = False,
+    max_slots: Annotated[
+        int | None,
+        typer.Option(
+            "--max-slots",
+            min=1,
+            help="EPUB and TEI: character-slot limit "
+            f"(EPUB default {DEFAULT_MAX_SLOTS:,}; TEI default is the core converter's).",
+            show_default=False,
+        ),
+    ] = None,
+) -> None:
+    """Convert an EPUB, TEI or PDF source into a Text-Fabric bundle.
+
+    The work is done by the separate corpora-core converters. Options after
+    `--` are passed to the TEI or PDF converter unchanged, for example
+    `corpora convert scan.pdf -- --languages eng+heb`.
+    """
+    source = source.expanduser()
+    if not source.exists():
+        raise ui.fail(f"source not found: {source}")
+    resolved_format = _infer_format(source, source_format)
+    if source.is_dir() and resolved_format is not ConvertFormat.TEI:
+        raise ui.fail(f"a directory source is only supported for TEI: {source}")
+    passthrough = list(ctx.args)
+    target = (output.expanduser() if output else _default_output(source)).absolute()
+
+    if resolved_format is ConvertFormat.EPUB:
+        if passthrough:
+            raise ui.fail(
+                "EPUB conversion takes no extra converter options — use --repair and --max-slots."
+            )
+        _run_epub_job(source, target, repair, max_slots or DEFAULT_MAX_SLOTS)
+        return
+
+    if repair:
+        raise ui.fail("--repair applies to EPUB sources only.")
+    if target.exists():
+        raise ui.fail(f"{target} already exists — the output must be a new directory.")
+
+    if resolved_format is ConvertFormat.TEI:
+        converter = core_tools.discover_tei_converter()
+        if converter is None:
+            ui.error("The TEI conversion tool (tei-to-tf) is not installed.")
+            ui.note(_CORE_TOOLS_HINT)
+            raise typer.Exit(2)
+        argv: list[str | Path] = [converter, source.absolute(), "--output", target]
+        if max_slots is not None:
+            argv += ["--max-slots", str(max_slots)]
+        _run_core_converter([*argv, *passthrough], target, "TEI")
+        return
+
+    if max_slots is not None:
+        raise ui.fail("--max-slots applies to EPUB and TEI sources only.")
+    runtime = core_tools.discover_pdf_runtime(extractor_supplied="--extractor" in passthrough)
+    if runtime is None:
+        ui.error("The PDF conversion tools (pdf-to-tf, corpora-pdf-extract) are not installed.")
+        ui.note(_CORE_TOOLS_HINT)
+        raise typer.Exit(2)
+    argv = [runtime.converter, source.absolute(), "--output", target]
+    if runtime.extractor is not None:
+        argv += ["--extractor", runtime.extractor]
+    _run_core_converter([*argv, *passthrough], target, "PDF")
+
+
+@app.command("convert-epub")
+def convert_epub(
+    source: Annotated[Path, typer.Argument(help="Path to a local EPUB file.", show_default=False)],
+    output: Annotated[
+        Path,
+        typer.Option(
+            "--output",
+            help="New output directory for the Text-Fabric bundle.",
+            show_default=False,
+        ),
+    ],
+    repair: Annotated[
+        bool,
+        typer.Option("--repair", help="Use the core converter's audited EPUB repair policy."),
+    ] = False,
+    max_slots: Annotated[
+        int,
+        typer.Option(
+            "--max-slots",
+            min=1,
+            help="Character-slot limit; raise it for very long books (no fixed ceiling).",
+        ),
+    ] = DEFAULT_MAX_SLOTS,
+) -> None:
+    """Convert a local EPUB to a validated Text-Fabric bundle (same as `convert`)."""
+    _run_epub_job(source, output, repair, max_slots)
+
+
 @app.command()
 def sidecar(
     protocol: Annotated[
@@ -418,21 +463,362 @@ def sidecar(
     return serve_sidecar()
 
 
+_JSON_OPTION = typer.Option(
+    "--json", help="Print the result as one JSON object on standard output."
+)
+
+
+def _emit_json(payload: dict[str, Any]) -> None:
+    print(json.dumps(payload, ensure_ascii=False))
+
+
+@contextlib.contextmanager
+def _core_errors(as_json: bool):
+    """Map corpora-core failures onto the CLI's exit-code contract.
+
+    Missing tools and requests core refuses are the request being wrong
+    (exit 2); core running and failing is work that failed (exit 1). With
+    ``--json`` the error is also the command's one stdout line, so a caller
+    such as the TUI never has to parse stderr.
+    """
+
+    def report(message: str, code: str, exit_code: int) -> typer.Exit:
+        ui.error(message)
+        if code == "core_unavailable":
+            ui.note(_CORE_TOOLS_HINT)
+        if as_json:
+            _emit_json({"error": message, "code": code})
+        return typer.Exit(exit_code)
+
+    try:
+        yield
+    except core_archive.CoreUnavailableError as exc:
+        raise report(str(exc), "core_unavailable", 2) from exc
+    except core_archive.CoreRequestError as exc:
+        raise report(str(exc), exc.code or "refused", 2) from exc
+    except core_archive.CoreFailureError as exc:
+        raise report(str(exc), "core_failed", 1) from exc
+
+
+def _refuse(message: str, code: str, as_json: bool) -> typer.Exit:
+    """A request this command can refuse on its own: exit 2, like `ui.fail`.
+
+    With ``--json`` the refusal is also the one JSON object on stdout, the
+    same shape core's refusals take, so a caller parses every failure alike.
+    """
+    ui.error(message)
+    if as_json:
+        _emit_json({"error": message, "code": code})
+    return typer.Exit(2)
+
+
 @app.command()
 def validate(
-    corpus: Annotated[Path, typer.Argument(help="Path to a .corpus archive.", show_default=False)],
+    corpus: Annotated[
+        Path,
+        typer.Argument(
+            help="A Text-Fabric bundle directory, or a .zip/.corpus/.cusx/.ctei archive.",
+            show_default=False,
+        ),
+    ],
+    as_json: Annotated[bool, _JSON_OPTION] = False,
 ) -> None:
-    """Run the corpus integrity checks over a .corpus file."""
-    archive = corpus.expanduser()
-    if not archive.is_file():
-        raise ui.fail(f"corpus file not found: {archive}")
-    try:
-        summary = validate_archive(archive)
-    finally:
-        _release_command_resources()
-    ui.print_validation(summary)
+    """Check that Text-Fabric and Context-Fabric can load a bundle or archive.
+
+    Runs corpora-core's `corpora-validate`. A bundle directory is staged as
+    a ZIP of its .tf files first.
+    """
+    target = corpus.expanduser()
+    if not target.exists():
+        raise _refuse(f"corpus not found: {target}", "not_found", as_json)
+    with _core_errors(as_json):
+        summary = core_archive.validate(target)
+    if as_json:
+        _emit_json(summary)
+    else:
+        ui.print_validation(summary)
     if not summary.get("valid"):
         raise typer.Exit(1)
+
+
+@app.command()
+def show(
+    corpus: Annotated[
+        Path,
+        typer.Argument(
+            help="A Text-Fabric bundle directory, or a .zip/.corpus archive.", show_default=False
+        ),
+    ],
+    ref: Annotated[
+        str,
+        typer.Option(help="Section reference whose passages to print.", show_default=False),
+    ] = "",
+    node: Annotated[
+        int | None,
+        typer.Option(min=1, help="Node number to inspect.", show_default=False),
+    ] = None,
+    sections: Annotated[
+        bool,
+        typer.Option("--sections", help="List sections a page at a time (see --parent)."),
+    ] = False,
+    parent: Annotated[
+        str,
+        typer.Option(help="With --sections: list the sections under this one.", show_default=False),
+    ] = "",
+    versions: Annotated[
+        bool, typer.Option("--versions", help="Print the corpus's version history.")
+    ] = False,
+    text_format: Annotated[
+        str,
+        typer.Option(
+            "--text-format",
+            help="With --ref: a Text-Fabric text format, such as text-orig-full.",
+            show_default=False,
+        ),
+    ] = "",
+    offset: Annotated[int, typer.Option(min=0, help="First passage or section to print.")] = 0,
+    limit: Annotated[
+        int, typer.Option(min=1, max=500, help="Most passages or sections to print.")
+    ] = 50,
+    as_json: Annotated[bool, _JSON_OPTION] = False,
+) -> None:
+    """Browse a corpus through Context-Fabric: sections, passages and nodes.
+
+    Without options it prints the section tree and node types. `--ref`
+    prints the passages under a section; `--node` prints one node's
+    features and context; `--sections` pages through a level of sections;
+    `--versions` prints the version history. The reads come from
+    corpora-core.
+    """
+    target = corpus.expanduser()
+    if not target.exists():
+        raise _refuse(f"corpus not found: {target}", "not_found", as_json)
+    chosen = [bool(ref), node is not None, sections, versions]
+    if sum(chosen) > 1:
+        raise _refuse(
+            "pass only one of --ref, --node, --sections and --versions.", "bad_options", as_json
+        )
+    if parent and not sections:
+        raise _refuse("--parent goes with --sections.", "bad_options", as_json)
+    if text_format and not ref:
+        raise _refuse("--text-format goes with --ref.", "bad_options", as_json)
+
+    if versions:
+        with _core_errors(as_json):
+            history = core_archive.read(target, "versions")
+        if as_json:
+            _emit_json(history)
+            return
+        listing = ui.table("version", "title", "date", "current")
+        for entry in history.get("versions") or []:
+            cells = (entry.get("label"), entry.get("title"), entry.get("at"))
+            listing.add_row(
+                *(str(cell or "") for cell in cells), ui.OK if entry.get("current") else ""
+            )
+        ui.heading(f"{ui.TITLE} versions", gap=1)
+        ui.out.print(listing)
+        return
+
+    if sections:
+        with _core_errors(as_json):
+            page = core_archive.read(
+                target, "sections", parent=parent or None, offset=offset, limit=limit
+            )
+        if as_json:
+            _emit_json(page)
+            return
+        rows = page.get("items") or []
+        listing = ui.table("ref", "title", "type", "children", "slots")
+        listing.columns[0].style = "accent"
+        for row in rows:
+            cells = ("ref", "title", "otype", "child_count", "words")
+            listing.add_row(*(str(row.get(cell, "")) for cell in cells))
+        ui.heading(f"{ui.SECTIONS} {parent or 'sections'}", gap=1)
+        ui.out.print(listing)
+        total = page.get("total")
+        if isinstance(total, int) and total > offset + len(rows):
+            ui.note(f"… {offset + len(rows)} of {total} sections shown")
+        return
+
+    if node is not None:
+        with _core_errors(as_json):
+            detail = core_archive.read(target, "node", node=node)
+        if as_json:
+            _emit_json(detail)
+            return
+        _print_node(detail)
+        return
+
+    if ref:
+        with _core_errors(as_json):
+            content = core_archive.read(
+                target, "content", ref=ref, fmt=text_format or None, offset=offset, limit=limit
+            )
+        if as_json:
+            _emit_json(content)
+            return
+        passages = content.get("passages") or []
+        ui.heading(f"{ui.PASSAGE} {ref}", gap=1)
+        ui.out.print(ui.passage_table(passages))
+        total = content.get("total")
+        if isinstance(total, int) and total > offset + len(passages):
+            ui.note(f"… {offset + len(passages)} of {total} passages shown")
+        return
+
+    with _core_errors(as_json):
+        index = core_archive.read(target, "index")
+    manifest = _bundle_manifest(target)
+    if as_json:
+        _emit_json({"manifest": manifest, **index})
+        return
+    if manifest:
+        scalars = {
+            key: value
+            for key, value in manifest.items()
+            if isinstance(value, (str, int, float, bool)) and str(value)
+        }
+        ui.heading(f"{ui.TITLE} manifest", gap=1)
+        ui.out.print(ui.key_value_table(scalars, key_header="field", value_header="value"))
+    # `sections` is `{"levels": [...], "items": [...]}`; each item carries
+    # `title`/`ref` and one level of `children`.
+    sections: dict[str, Any] = index.get("sections") or {}
+    items = sections.get("items") or []
+    ui.heading(f"{ui.SECTIONS} sections", gap=1 if not manifest else 2)
+    ui.out.print(ui.section_tree(items))
+    node_types = index.get("node_types") or []
+    if node_types:
+        ui.heading(f"{ui.RUN} structure")
+        ui.out.print(ui.node_type_table(node_types))
+    if items and items[0].get("ref"):
+        # Point at the next step: reading a section's passages.
+        ui.command_hint(f'corpora show {corpus} --ref "{items[0]["ref"]}"')
+
+
+def _bundle_manifest(target: Path) -> dict[str, Any]:
+    """Return a bundle directory's own ``manifest.json``, when it has one."""
+    if not target.is_dir():
+        return {}
+    for candidate in (target / "manifest.json", target.parent / "manifest.json"):
+        if candidate.is_file():
+            try:
+                data = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return {}
+            return data if isinstance(data, dict) else {}
+    return {}
+
+
+def _print_node(detail: dict[str, Any]) -> None:
+    summary = {
+        "node": detail.get("node"),
+        "type": detail.get("otype"),
+        "slots": f"{detail.get('first_slot')}–{detail.get('last_slot')}",
+        "section": detail.get("section_ref") or "",
+        "text": detail.get("text") or "",
+    }
+    ui.heading(f"{ui.PASSAGE} node {detail.get('node')}", gap=1)
+    ui.out.print(ui.key_value_table(summary, key_header="field", value_header="value"))
+    features = detail.get("features") or {}
+    if features:
+        ui.heading(f"{ui.RUN} features")
+        ui.out.print(ui.key_value_table(features, key_header="feature", value_header="value"))
+    context = detail.get("context") or []
+    if context:
+        ui.heading(f"{ui.SECTIONS} context")
+        table = ui.table("node", "type", "ref", justify=("right", "left", "left"))
+        for parent in context:
+            cells = (parent.get("node", ""), parent.get("otype", ""), parent.get("ref", ""))
+            table.add_row(*(str(cell) for cell in cells))
+        ui.out.print(table)
+
+
+# ── terminal app and Rex panes ───────────────────────────────────────────────
+
+rex_app = typer.Typer(
+    name="rex",
+    help="Run corpora in Rex panes and tabs (needs a Rex terminal).",
+    no_args_is_help=True,
+)
+app.add_typer(rex_app)
+
+
+class PaneWhere(StrEnum):
+    BELOW = "below"
+    RIGHT = "right"
+    WINDOW = "window"
+
+
+@contextlib.contextmanager
+def _optional_tool():
+    """A missing optional tool (NSH, Rex) is a request that cannot run: exit 2."""
+    try:
+        yield
+    except workspace.ToolMissingError as exc:
+        ui.error(str(exc))
+        raise typer.Exit(2) from exc
+
+
+@app.command()
+def tui() -> None:
+    """Open the terminal app: convert, validate and browse corpora interactively.
+
+    The app is an NSH app shipped with this package; NSH itself is separate.
+    """
+    with _optional_tool():
+        raise typer.Exit(workspace.run_tui())
+
+
+@rex_app.command("run", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+def rex_run(
+    ctx: typer.Context,
+    command: Annotated[
+        str,
+        typer.Argument(help="The corpora command to run: convert, validate, show, ..."),
+    ],
+    where: Annotated[
+        PaneWhere, typer.Option(help="Open the pane below, to the right, or in a new tab.")
+    ] = PaneWhere.BELOW,
+    label: Annotated[str, typer.Option(help="The pane's label.", show_default=False)] = "",
+    wait: Annotated[
+        bool, typer.Option("--wait/--no-wait", help="Wait for the command to exit.")
+    ] = True,
+    timeout: Annotated[
+        float | None,
+        typer.Option(min=1, help="Seconds to wait before giving up.", show_default=False),
+    ] = None,
+) -> None:
+    """Run a corpora command in a new Rex pane and report how it ended.
+
+    Prints one JSON object with the pane's block id and, with --wait, the
+    command's exit status, which is also this command's. A pane whose command
+    failed is zoomed and its tab marked unread.
+
+        corpora rex run validate book-tf
+        corpora rex run --where right convert book.epub -o book-tf
+    """
+    with _optional_tool():
+        raise typer.Exit(
+            workspace.run_in_pane(
+                [command, *ctx.args],
+                where=where.value,
+                label=label or None,
+                wait=wait,
+                timeout=timeout,
+            )
+        )
+
+
+@rex_app.command("workspace")
+def rex_workspace() -> None:
+    """Open a Rex tab with the terminal app beside a shell."""
+    with _optional_tool():
+        raise typer.Exit(workspace.open_workspace())
+
+
+@rex_app.command("scripts")
+def rex_scripts() -> None:
+    """Print the directory of the Rex Lua scripts and actions shipped here."""
+    print(workspace.REX_SCRIPTS)
 
 
 # ── schema / reconcile ───────────────────────────────────────────────────────
@@ -686,204 +1072,6 @@ def reconcile(
         ui.success("Reconciliation: PASS")
     if result.exit_code:
         raise typer.Exit(result.exit_code)
-
-
-# ── library ──────────────────────────────────────────────────────────────────
-# The `/storage` and `/storage/{filename}/…` surfaces of corpora-api as
-# plain subcommands, calling the same in-process services. Storage imports
-# are lazy: the scripting subcommands must not pay for the storage backends.
-
-
-def _storage():
-    from admin.services.storage import make_corpus_storage
-
-    return make_corpus_storage()
-
-
-@contextlib.contextmanager
-def _storage_errors():
-    """Map backend failures onto the CLI's exit-code contract.
-
-    Unconfigured storage is the request being wrong (exit 2, `ui.fail`);
-    a backend that was reached and refused is work that failed (exit 1).
-    """
-    from admin.services.storage import StorageError, StorageNotConfiguredError
-
-    try:
-        yield
-    except StorageNotConfiguredError as exc:
-        raise ui.fail(f"storage not configured: {exc}") from exc
-    except StorageError as exc:
-        ui.error(f"storage error: {exc}")
-        raise typer.Exit(1) from exc
-
-
-@library_app.command("list")
-def library_list() -> None:
-    """List stored archives."""
-    with _storage_errors():
-        corpora = list(_storage().list())
-    if not corpora:
-        ui.info("No stored corpora.")
-        return
-    table = ui.table("filename", "size", "repo", justify=("left", "right", "left"))
-    total_bytes = 0
-    for item in corpora:
-        size = _human_size(item.size_bytes) if item.size_bytes else "?"
-        total_bytes += item.size_bytes or 0
-        table.add_row(item.filename, size, item.repo_id)
-    ui.block(table)
-    total = f", {total_bytes / (1024 * 1024):.1f} MB" if total_bytes else ""
-    ui.note(f"{ui.LIBRARY} {len(corpora)} stored corpora{total}.")
-    ui.command_hint(f"corpora library show {corpora[0].filename}")
-
-
-@library_app.command("show")
-def library_show(
-    filename: Annotated[str, typer.Argument(help="Stored archive filename.", show_default=False)],
-    ref: Annotated[
-        str,
-        typer.Option(
-            help="Section reference whose passages should be printed.", show_default=False
-        ),
-    ] = "",
-) -> None:
-    """Show a stored archive's manifest, structure, and section tree."""
-    from admin.services.corpus_detail import get_content, get_index, get_manifest, invalidate
-
-    # corpus_detail (via text-fabric) chatters on stdout; `ui.spinner` keeps
-    # stdout clean for the rendered output.
-    try:
-        with _storage_errors():
-            with ui.spinner(f"Reading {filename}…"):
-                manifest = get_manifest(filename)
-                index = get_index(filename)
-                content = get_content(filename, ref=ref) if ref else None
-    finally:
-        # The service caches the API for server-side repeated reads. A CLI
-        # invocation has no subsequent request that can benefit from it, so
-        # discard the extraction and its mmap-backed API at this boundary.
-        with contextlib.suppress(Exception):
-            invalidate(filename)
-        _release_command_resources()
-
-    scalars = {
-        key: value
-        for key, value in manifest.items()
-        if isinstance(value, (str, int, float, bool)) and str(value)
-    }
-    ui.heading(f"{ui.TITLE} manifest", gap=1)
-    ui.out.print(ui.key_value_table(scalars, key_header="field", value_header="value"))
-
-    # `sections` is `{"levels": [...], "items": [...]}` (see
-    # corpus_detail._build_sections); each item carries `title`/`ref` and
-    # one level of `children`.
-    sections: dict[str, Any] = index.get("sections") or {}
-    items = sections.get("items") or []
-    ui.heading(f"{ui.SECTIONS} sections")
-    ui.out.print(ui.section_tree(items))
-
-    node_types = index.get("node_types") or []
-    if node_types:
-        ui.heading(f"{ui.RUN} structure")
-        ui.out.print(ui.node_type_table(node_types))
-
-    if content is None and items and items[0].get("ref"):
-        # Point at the next step: reading a section's passages.
-        ui.command_hint(f'corpora library show {filename} --ref "{items[0]["ref"]}"')
-
-    if content is not None:
-        passages = content.get("passages") or []
-        ui.heading(f"{ui.PASSAGE} {ref}")
-        ui.out.print(ui.passage_table(passages))
-        total = content.get("total")
-        if total and total > len(passages):
-            ui.note(f"… {len(passages)} of {total} passages shown")
-
-
-# Publishing, downloading and deleting act on shared storage on someone's
-# behalf, so they wait for `corpora auth` (issue #28): hidden from help and
-# refusing to run until the CLI knows who is asking. The real implementations
-# (`_cmd_library_*` below) are kept wired for tests — registering them as the
-# command bodies is what unlocks them.
-AUTH_ISSUE = "https://github.com/exegia/homebrew-corpora/issues/28"
-
-LOCKED_LIBRARY_COMMANDS = ("publish", "download", "delete")
-
-
-def _locked(command: str) -> SystemExit:
-    return ui.fail(
-        f"`corpora library {command}` needs a signed-in corpora account, and "
-        f"`corpora auth` does not exist yet — see {AUTH_ISSUE}. "
-        "`corpora library list` and `corpora library show` work without one."
-    )
-
-
-# The locked commands are registered hidden: absent from help and from
-# Click's "No such command" suggestions, but someone who knows they exist
-# gets the explanation rather than a typo error. The arguments are optional
-# on purpose — the lock must answer before Click can demand an argument.
-
-
-@library_app.command(hidden=True)
-def publish(corpus: Annotated[str, typer.Argument()] = "") -> None:
-    raise _locked("publish")
-
-
-@library_app.command(hidden=True)
-def download(
-    filename: Annotated[str, typer.Argument()] = "",
-    dest: Annotated[str, typer.Option()] = "",
-) -> None:
-    raise _locked("download")
-
-
-@library_app.command(hidden=True)
-def delete(
-    filename: Annotated[str, typer.Argument()] = "",
-    yes: Annotated[bool, typer.Option("--yes", "-y")] = False,
-) -> None:
-    raise _locked("delete")
-
-
-def _cmd_library_publish(corpus: str) -> None:
-    path = Path(corpus).expanduser()
-    if not path.is_file():
-        raise ui.fail(f"local corpus not found: {path}")
-    # `ui.spinner` also keeps the backend off stdout — only the URL below
-    # belongs there.
-    with _storage_errors():
-        with ui.spinner(f"Publishing {path.name}…"):
-            stored = _storage().upload(path)
-    ui.success(f"Published: {stored.filename}", emoji=ui.PUBLISH)
-    print(stored.url)
-
-
-def _cmd_library_download(filename: str, dest: str = "") -> None:
-    dest_dir = Path(dest).expanduser() if dest else Path.cwd()
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    # Backend chatter stays off stdout (see `ui.spinner`); the path below is
-    # the command's only stdout line.
-    with _storage_errors():
-        with ui.spinner(f"Downloading {filename}…"):
-            target = _storage().download(filename, dest_dir)
-    ui.success(f"Downloaded: {filename}", emoji=ui.DOWNLOAD)
-    print(target)
-
-
-def _cmd_library_delete(filename: str, yes: bool = False) -> None:
-    if not yes:
-        if not sys.stdin.isatty():
-            raise ui.fail(f"refusing to delete {filename} without --yes (stdin is not a terminal).")
-        from rich.prompt import Confirm
-
-        prompt = f"{ui.TRASH} Delete [accent]{filename}[/accent] from storage?"
-        if not Confirm.ask(prompt, console=ui.err):
-            ui.note("Aborted.")
-            raise typer.Exit(1)
-    with _storage_errors():
-        _storage().delete(filename)
-    ui.success(f"Deleted: {filename}", emoji=ui.TRASH)
 
 
 # ── entry point ──────────────────────────────────────────────────────────────

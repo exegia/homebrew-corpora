@@ -13,13 +13,14 @@ start request returns `runtime_unavailable`.
 
 ## Human-facing command
 
-The command is `corpora convert-epub INPUT --output OUTPUT`. It invokes
+The command is `corpora convert INPUT --output OUTPUT` for an EPUB source
+(`corpora convert-epub` is the same command restricted to EPUB). It invokes
 the same job implementation as the sidecar, writes human-readable progress and
 diagnostics to standard error, and writes the completed bundle path to standard
 output only on success. It exits 0 for success, 1 for a rejected or failed job,
 2 for invalid arguments or unavailable capability, and 130 for cancellation.
-The existing `corpora convert` command is unchanged. This EPUB bundle path is
-separate from the released `.corpus` conversion path.
+TEI and PDF sources also go through `corpora convert`, but they run the core
+`tei-to-tf` and `pdf-to-tf` commands directly and are not sidecar jobs.
 
 ## Transport
 

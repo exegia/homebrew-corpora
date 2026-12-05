@@ -7,7 +7,7 @@ FORMULA  := $(TAP)/cli
 
 .DEFAULT_GOAL := help
 
-.PHONY: help tap style audit install test pytest install-script ci docs
+.PHONY: help tap style audit install test pytest install-script ci tui-test docs
 
 help: ## List targets
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
@@ -29,7 +29,7 @@ audit: tap ## Homebrew formula audit
 install: tap ## Build/install the formula from this checkout
 	brew install --formula $(FORMULA)
 
-test: ## Run the formula's test block (convert -> validate round-trip)
+test: ## Run the formula's test block (convert request handling, reference retrieval)
 	brew test $(FORMULA)
 
 pytest: ## Lint + test the corpora_cli Python package (uv-managed venv)
@@ -48,6 +48,9 @@ ci: style audit install test pytest ## Everything the PR check job runs
 # The README's terminal shots are generated, never hand-captured, so they
 # can't drift from what `corpora_cli.ui` prints. The SVGs come out of Rich's
 # own exporter; the GIF needs a real terminal, so it goes through vhs.
+
+tui-test: ## Type-check and test the terminal app (needs nsh on PATH)
+	cd src/corpora_cli/tui && nsh check && nsh test
 
 docs: ## Re-record the README's terminal shots (docs/*.svg + the convert GIF)
 	@command -v uv >/dev/null || brew install uv

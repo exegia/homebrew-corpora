@@ -1,23 +1,25 @@
-# corpora — terminal conversion CLI, hosted in this repo (src/corpora_cli).
+# corpora — command-line and terminal UI for corpora-core, hosted in this
+# repo (src/corpora_cli).
 #
 # The formula installs the corpora-cli package into its own virtualenv with
-# pip resolving the (many) Python dependencies — corpora-py and everything
-# under it — from PyPI, rather than vendoring every dependency as a Homebrew
-# resource stanza: this is a personal tap, and the dependency closure
-# (text-fabric, context-fabric, lxml, fastapi, ...) would be unmaintainable
-# as resources.
+# pip resolving its few Python dependencies (typer, rich, corpora-linking)
+# from PyPI, rather than vendoring each as a Homebrew resource stanza: this
+# is a personal tap.
+#
+# The corpora-core tools the commands run (the converters, corpora-validate)
+# are separate and are not installed by this formula; neither are the
+# optional NSH (`corpora tui`) and Rex (`corpora rex`) tools.
 #
 # `url` points at this repo's own release-tag tarball; the tag's VERSION
 # file is the package version (hatch reads it), so the tarball builds the
 # exact released wheel (version is inferred from the tag URL — an explicit
 # stanza fails `brew audit` as redundant). The bump workflow
 # (.github/workflows/bump.yml) rewrites url/sha256 on each corpora-cli
-# release tag. `corpora-api` and `cf-mcp` still come from the corpora-py
-# dependency's entry points.
+# release tag.
 class Cli < Formula
   include Language::Python::Virtualenv
 
-  desc "Convert documents into queryable .corpus text archives"
+  desc "Command-line and terminal UI for the corpora-core corpus tools"
   homepage "https://github.com/exegia/homebrew-corpora"
   url "https://github.com/exegia/homebrew-corpora/archive/refs/tags/v2.3.0.tar.gz"
   sha256 "e4e11114538531c1bb981b344f5fb47ea20fc1af518102c4dc3573200f21fb4a"
@@ -27,29 +29,32 @@ class Cli < Formula
 
   def install
     virtualenv_create(libexec, "python3.13")
-    # Resolve corpora-py and the rest of the closure from PyPI; buildpath is
-    # the corpora-cli source tree itself.
+    # Resolve the dependencies from PyPI; buildpath is the corpora-cli source
+    # tree itself.
     system libexec/"bin/python", "-m", "pip", "install", buildpath.to_s
-    # corpora-py < 2.3.0 also declares a `corpora` entry point; whichever
-    # wheel pip happens to install last owns bin/corpora. Reinstall
-    # corpora-cli on top so its script deterministically wins.
+    # Releases up to 2.3.x depend on corpora-py, and this formula builds
+    # whichever release `url` names, so the three fix-ups those releases need
+    # stay until the pinned release no longer has that dependency. On a
+    # release without corpora-py each of them does nothing.
+    #  1. corpora-py < 2.3.0 also declares a `corpora` entry point; reinstall
+    #     corpora-cli on top so its script deterministically wins.
     system libexec/"bin/python", "-m", "pip", "install",
            "--force-reinstall", "--no-deps", buildpath.to_s
-    # Strip the REPL/serving extras the CLI never reaches (uvicorn --reload
-    # watchers, ipython completion) — the same set corpora-py's Vercel
-    # deploy uninstalls as runtime-unreachable. Besides the weight,
-    # Homebrew's post-install linkage fixer hard-fails on watchfiles'
-    # Rust dylib ("Failed changing dylib ID"), so these must be gone
-    # before Homebrew post-processes the keg.
+    #  2. Homebrew's linkage fixer hard-fails on watchfiles' Rust dylib
+    #     ("Failed changing dylib ID"), so the serving extras must be gone
+    #     before Homebrew post-processes the keg.
     system libexec/"bin/python", "-m", "pip", "uninstall", "-y",
            "uvloop", "watchfiles", "jedi", "parso"
     bin.install_symlink libexec/"bin/corpora"
-    bin.install_symlink libexec/"bin/corpora-api"
-    bin.install_symlink libexec/"bin/cf-mcp"
+    #  3. `corpora-api` and `cf-mcp` are corpora-py's entry points: link them
+    #     only where the release still installs them.
+    %w[corpora-api cf-mcp].each do |name|
+      bin.install_symlink libexec/"bin"/name if (libexec/"bin"/name).exist?
+    end
   end
 
   # Homebrew's post-install processing leaves many of the pip-installed
-  # native extensions (lxml, pdf-inspector, hf_xet, ...) with invalid ad-hoc
+  # native extensions (pydantic-core, ...) with invalid ad-hoc
   # code signatures; on Apple Silicon the kernel then SIGKILLs the process
   # with "Code Signature Invalid" the moment such a page is executed. Re-sign
   # every Mach-O in the virtualenv after everything else has touched it —
@@ -66,18 +71,10 @@ class Cli < Formula
   end
 
   test do
-    (testpath/"sample.txt").write <<~TEXT
-      Sample Title
-
-      Chapter 1
-
-      Hello world this is a paragraph of test content for the formula.
-
-      Another paragraph with more words to convert into an archive.
-    TEXT
-    system bin/"corpora", "convert", "sample.txt", "-o", "sample.corpus"
-    assert_path_exists testpath/"sample.corpus"
-    system bin/"corpora", "validate", "sample.corpus"
+    # The corpora-core tools the commands run are not installed by this
+    # formula, so the test checks the command surface and the one feature
+    # that needs nothing else: reference retrieval.
+    assert_match "convert", shell_output("#{bin}/corpora --help")
 
     (testpath/"snapshot.json").write <<~JSON
       {"endpoint":{
